@@ -1,0 +1,11 @@
+anyio==4.11.0
+fastapi==0.128.0
+feedgen==1.0.0
+h11==0.16.0
+mutagen==1.47.0
+py2app==0.28.10
+pydantic==2.12.5
+pydantic_core==2.41.5
+rumps==0.4.0
+starlette==0.50.0
+uvicorn==0.40.0
