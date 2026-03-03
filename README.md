@@ -12,8 +12,31 @@ A completely self-contained macOS Menu Bar application built in Python that host
 
 ## Prerequisites
 - macOS
-- Python 3.9+
-- The `ffmpeg` or `mutagen` tools installed for reading audio metadata (handled via `requirements.txt`).
+- Python 3.9+ (already built into modern macOS)
+
+## Beginner's Quick Start Guide
+*Not a programmer? No problem! Here is the 101 guide to getting this running.*
+
+1. **Download & Extract**: Once you download the `PodcastApp-Source.zip` file, double-click it to extract the folder. Move this folder to a permanent home (like your `Documents` or `Applications` folder).
+2. **Open Terminal**: Press `Cmd + Space` (Spotlight), type **Terminal**, and hit Enter.
+3. **Navigate to the Folder**: Type `cd ` (with a space at the end). Then, click and drag the extracted folder from Finder directly into the Terminal window and press Enter.
+4. **Install Requirements**: Copy and paste this exact command into the Terminal, and press Enter:
+   ```bash
+   pip3 install -r requirements.txt
+   ```
+5. **Launch the App**: Once the installation is done, run the app by pasting this command:
+   ```bash
+   python3 app.py
+   ```
+   *Note: A small red dot (**🔴**) will appear in the top-right of your screen, next to your WiFi/battery icons.*
+6. **Configure & Start**: 
+   - Click the 🔴 icon. 
+   - Click **Directory** and point to a folder containing `.m4a` audio files.
+   - Click **Start Server** (the icon will turn 🟢).
+   - Click **Copy RSS Link**.
+7. **Listen**: Open the Apple Podcasts app on your Mac or iPhone. Go to File > **Add a Show by URL...**, paste the link, and hit Subscribe!
+
+---
 
 ## Installation for Development
 
