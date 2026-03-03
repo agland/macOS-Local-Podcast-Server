@@ -1,4 +1,6 @@
 import os
+import sys
+import json
 import time
 import socket
 import signal
@@ -11,23 +13,33 @@ from contextlib import asynccontextmanager
 from typing import List, Dict, Any, Optional
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import Response
 from mutagen.mp4 import MP4
 from feedgen.feed import FeedGenerator
 
 # --- CONFIGURATION ---
-PODCAST_DIR = Path(os.environ.get("PODCAST_DIR", "./"))
-PODCAST_TITLE = os.environ.get("PODCAST_TITLE", "Local Podcast")
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8000"))
+PODCAST_CONFIG_JSON = os.environ.get("PODCAST_CONFIG_JSON", "[]")
+
+try:
+    podcasts_config = json.loads(PODCAST_CONFIG_JSON)
+except Exception as e:
+    print(f"Error parsing podcast config: {e}")
+    podcasts_config = []
 
 # Global State
-rss_feed_cache: str = ""
-generation_status: str = "Idle"
-processed_count: int = 0
-total_count: int = 0
+# Dictionary mapping podcast ID to its RSS XML string
+rss_feeds: Dict[str, str] = {}
+# Dictionary mapping podcast ID to its current generation status
+generation_statuses: Dict[str, str] = {pod['id']: "Idle" for pod in podcasts_config}
+# Dictionary mapping podcast ID to processing counts
+processing_stats: Dict[str, Dict[str, int]] = {
+    pod['id']: {"processed": 0, "total": 0} for pod in podcasts_config
+}
+
 shutdown_event = threading.Event()
 
 def get_local_ip() -> str:
@@ -75,7 +87,8 @@ def parse_file_metadata(file_path: Path, base_url: str) -> Optional[Dict[str, An
              description = audio.tags['\xa9cmt'][0]
 
         filename_quoted = urllib.parse.quote(file_path.name)
-        file_url = f"{base_url}/audio/{filename_quoted}"
+        # The base URL now includes the podcast ID mount point, so we just append the filename
+        file_url = f"{base_url}/{filename_quoted}"
         
         return {
             'id': file_url,
@@ -89,53 +102,65 @@ def parse_file_metadata(file_path: Path, base_url: str) -> Optional[Dict[str, An
         print(f"Error reading metadata for {file_path.name}: {e}", flush=True)
         return None
 
-def generate_feed_background(base_url: str):
-    """Background thread to handle the long-running scan concurrently."""
-    global rss_feed_cache, generation_status, processed_count, total_count
+def generate_feed_for_podcast(podcast: dict, base_url: str):
+    """Generates the RSS feed for a specific podcast."""
+    pod_id = podcast['id']
+    pod_title = podcast['title']
+    pod_dir = Path(podcast['dir'])
+    
+    if not pod_dir.exists():
+         generation_statuses[pod_id] = "Error: Directory not found"
+         return
+
     try:
-        generation_status = "Scanning files..."
-        files = sorted(list(PODCAST_DIR.glob("*.m4a")))
-        total_count = len(files)
+        generation_statuses[pod_id] = "Scanning files..."
+        files = sorted(list(pod_dir.glob("*.m4a")))
+        total = len(files)
+        processing_stats[pod_id]["total"] = total
         
-        if total_count == 0:
-            generation_status = "Complete (No files)"
+        if total == 0:
+            generation_statuses[pod_id] = "Complete (No files)"
             return
 
         # Phase 1: Concurrently extract metadata (I/O heavy)
         metadata_results = []
-        max_workers = min(32, (os.cpu_count() or 1) * 4) # Optimize for I/O bound tasks
+        max_workers = min(16, (os.cpu_count() or 1) * 2) 
         
-        print(f"Starting parallel metadata extraction for {total_count} files using {max_workers} threads...", flush=True)
+        print(f"[{pod_id}] Starting parallel metadata extraction for {total} files...", flush=True)
         
+        # Audio mount base URL for this specific podcast
+        audio_base_url = f"{base_url}/audio/{pod_id}"
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-            # Map files to futures
-            future_to_file = {executor.submit(parse_file_metadata, fp, base_url): fp for fp in files}
+            future_to_file = {executor.submit(parse_file_metadata, fp, audio_base_url): fp for fp in files}
             
             for i, future in enumerate(concurrent.futures.as_completed(future_to_file)):
                 if shutdown_event.is_set():
-                    print("Shutdown requested, aborting feed generation.", flush=True)
                     return
                     
-                processed_count = i + 1
-                if processed_count % 50 == 0 or processed_count == total_count:
-                    print(f"[{processed_count}/{total_count}] Metadata extracted...", flush=True)
+                processed = i + 1
+                processing_stats[pod_id]["processed"] = processed
+                
+                if processed % 50 == 0 or processed == total:
+                    print(f"[{pod_id}] Processed {processed}/{total} files...", flush=True)
                 
                 result = future.result()
                 if result:
                     metadata_results.append(result)
 
-        # Phase 2: Build the feed sequentially (FeedGenerator is not thread-safe)
-        generation_status = "Building RSS Feed..."
-        print("Building RSS Feed XML...", flush=True)
+        if shutdown_event.is_set():
+            return
+
+        # Phase 2: Build the feed sequentially
+        generation_statuses[pod_id] = "Building RSS Feed..."
         
-        # Sort metadata by pub date (newest first is preferred for podcasts)
         metadata_results.sort(key=lambda x: x['pub_date'], reverse=True)
         
         fg = FeedGenerator()
         fg.load_extension('podcast')
-        fg.title(PODCAST_TITLE)
-        fg.description(f'Local archive of {PODCAST_TITLE} podcasts')
-        fg.link(href=base_url, rel='alternate')
+        fg.title(pod_title)
+        fg.description(f'Local archive of {pod_title}')
+        fg.link(href=f"{base_url}/{pod_id}/feed.xml", rel='alternate')
         fg.language('en')
         
         for meta in metadata_results:
@@ -146,13 +171,23 @@ def generate_feed_background(base_url: str):
             fe.pubDate(meta['pub_date'])
             fe.enclosure(meta['url'], meta['length'], 'audio/mp4')
 
-        rss_feed_cache = fg.rss_str(pretty=True).decode('utf-8')
-        generation_status = "Complete"
-        print(f"Feed generation successfully finished! Ready for clients.", flush=True)
+        rss_feeds[pod_id] = fg.rss_str(pretty=True).decode('utf-8')
+        generation_statuses[pod_id] = "Complete"
+        print(f"[{pod_id}] Feed generation complete! Ready for clients.", flush=True)
         
     except Exception as e:
-        generation_status = f"Error: {e}"
-        print(f"CRITICAL ERROR in background generation: {e}", flush=True)
+        generation_statuses[pod_id] = f"Error: {e}"
+        print(f"[{pod_id}] CRITICAL ERROR: {e}", flush=True)
+
+def generate_all_feeds_background(base_url: str):
+    """Background thread to handle the long-running scan for all configured podcasts."""
+    # We can run each podcast sequentially to save CPU, or thread them.
+    # Given they already use ThreadPools under the hood, running the podcasts sequentially is safer for I/O.
+    for pod in podcasts_config:
+        if shutdown_event.is_set():
+            break
+        generate_feed_for_podcast(pod, base_url)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -160,51 +195,67 @@ async def lifespan(app: FastAPI):
     base_url = f"http://{local_ip}:{PORT}"
     
     print(f"--- SERVER STARTING ON {HOST}:{PORT} ---", flush=True)
-    print(f"Local URL: {base_url}", flush=True)
-    print(f"Feed URL:  {base_url}/feed.xml", flush=True)
+    print(f"Found {len(podcasts_config)} podcasts configured.", flush=True)
     
-    # Reset shutdown event
     shutdown_event.clear()
     
-    # Start generation in background
-    thread = threading.Thread(target=generate_feed_background, args=(base_url,))
+    thread = threading.Thread(target=generate_all_feeds_background, args=(base_url,))
     thread.daemon = True
     thread.start()
     
-    if PODCAST_DIR.exists():
-        app.mount("/audio", StaticFiles(directory=str(PODCAST_DIR)), name="audio")
-        
+    # Mount podcast directories dynamically
+    for pod in podcasts_config:
+        pod_dir = Path(pod['dir'])
+        pod_id = pod['id']
+        if pod_dir.exists():
+            app.mount(f"/audio/{pod_id}", StaticFiles(directory=str(pod_dir)), name=f"audio_{pod_id}")
+            print(f"Mounted /audio/{pod_id} -> {pod_dir}", flush=True)
+        else:
+            print(f"Warning: Directory not found for {pod_id} at {pod_dir}", flush=True)
+            
     yield
     
-    # Graceful shutdown handler
     print("Initiating graceful shutdown...", flush=True)
     shutdown_event.set()
-    # Wait briefly for background threads to notice shutdown
     time.sleep(0.5)
 
 app = FastAPI(lifespan=lifespan)
 
-@app.get("/feed.xml")
-async def get_feed():
-    if rss_feed_cache:
-        return Response(content=rss_feed_cache, media_type="application/xml")
+@app.get("/{podcast_id}/feed.xml")
+async def get_feed(podcast_id: str):
+    if podcast_id not in generation_statuses:
+        raise HTTPException(status_code=404, detail="Podcast not found")
+        
+    if podcast_id in rss_feeds and rss_feeds[podcast_id]:
+        return Response(content=rss_feeds[podcast_id], media_type="application/xml")
     
-    progress = f" ({processed_count}/{total_count})" if total_count > 0 else ""
-    return Response(content=f"<?xml version='1.0' encoding='UTF-8'?><status>{generation_status}{progress}</status>", media_type="application/xml")
+    status = generation_statuses.get(podcast_id, "Unknown")
+    stats = processing_stats.get(podcast_id, {"processed": 0, "total": 0})
+    processed = stats["processed"]
+    total = stats["total"]
+    
+    progress = f" ({processed}/{total})" if total > 0 else ""
+    return Response(
+        content=f"<?xml version='1.0' encoding='UTF-8'?><status><state>{status}</state><progress>{progress}</progress></status>",
+        media_type="application/xml"
+    )
 
 @app.get("/")
 async def index():
     return {
-        "title": PODCAST_TITLE,
-        "status": generation_status,
-        "processed": processed_count,
-        "total": total_count,
-        "directory": str(PODCAST_DIR),
-        "port": PORT
+        "status": "Server Running",
+        "port": PORT,
+        "podcasts": [
+            {
+                "id": pod['id'],
+                "title": pod['title'],
+                "status": generation_statuses.get(pod['id'], "Unknown"),
+                "progress": f"{processing_stats[pod['id']]['processed']}/{processing_stats[pod['id']]['total']}"
+            } for pod in podcasts_config
+        ]
     }
 
 if __name__ == "__main__":
-    # Ensure signal handlers allow clean exits in standalone mode
     signal.signal(signal.SIGINT, lambda s, f: sys.exit(0))
     signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
     

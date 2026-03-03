@@ -3,11 +3,12 @@
 A completely self-contained macOS Menu Bar application built in Python that hosts a local folder of `.m4a` files as an RSS feed. Perfect for listening to local audio archives via the Apple Podcasts app on iOS and macOS, without needing cloud hosting or an active internet connection!
 
 ## Features
+- **Multi-Podcast Support**: Host multiple different podcast folders simultaneously. Each gets its own generated RSS feed and isolated audio server on the same port!
 - **Native macOS Interface**: Runs quietly in the status bar using `rumps`.
-- **Zero Config Setup**: Uses native AppleScript dialogs to choose your podcast directory.
+- **Zero Config Setup**: Uses native AppleScript dialogs to choose your podcast directories.
 - **Lightning Fast Scanning**: Uses multi-threading (`concurrent.futures`) to instantly scan thousands of audio files to extract titles, descriptions, and dates.
-- **Customizable**: Assign your own podcast series title and custom localhost port.
-- **Copy & Paste Simplicity**: One-click "Copy RSS Link" straight to your macOS clipboard.
+- **Customizable**: Assign your own podcast series titles and a custom localhost networking port.
+- **Copy & Paste Simplicity**: One-click "Copy RSS Link" per podcast straight to your macOS clipboard.
 - **Graceful Execution**: The FastAPI server runs as an isolated background process to prevent any UI freezing or thread locking.
 
 ## Prerequisites

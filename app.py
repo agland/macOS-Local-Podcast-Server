@@ -4,12 +4,20 @@ import json
 import socket
 import datetime
 import subprocess
+import string
+import random
 from pathlib import Path
 import rumps
 
 CONFIG_FILE = "config.json"
-DEFAULT_TITLE = "Local Podcast"
 DEFAULT_PORT = 8000
+
+def generate_id(title):
+    valid_chars = f"-_{string.ascii_letters}{string.digits}"
+    base_id = "".join(c for c in title.lower().replace(" ", "-") if c in valid_chars)
+    if not base_id:
+        return f"podcast-{random.randint(1000, 9999)}"
+    return base_id
 
 class PodcastApp(rumps.App):
     def __init__(self):
@@ -17,61 +25,126 @@ class PodcastApp(rumps.App):
         self.config = self.load_config()
         self.server_process = None
         self.log_file = None
+        self.build_menu()
+
+    def build_menu(self):
+        self.menu.clear()
         
-        # UI Elements
+        # Static elements at the top
         self.start_stop_button = rumps.MenuItem("Start Server", callback=self.toggle_server)
-        dir_display = self.config.get('dir', 'Not Set')
-        if len(dir_display) > 20:
-            dir_display = f"...{dir_display[-17:]}"
-        self.dir_button = rumps.MenuItem(f"Directory: {dir_display}", callback=self.select_directory)
-        self.name_button = rumps.MenuItem(f"Name: {self.config.get('title', DEFAULT_TITLE)}", callback=self.set_name)
+        if self.server_process:
+            self.start_stop_button.title = "Stop Server"
+            
         self.port_button = rumps.MenuItem(f"Port: {self.config.get('port', DEFAULT_PORT)}", callback=self.set_port)
-        self.copy_link_button = rumps.MenuItem("Copy RSS Link", callback=self.copy_link)
-        self.quit_button_custom = rumps.MenuItem("Quit", callback=self.quit_app)
         
-        self.menu = [
-            self.start_stop_button,
-            "---",
-            self.dir_button,
-            self.name_button,
-            self.port_button,
-            "---",
-            self.copy_link_button,
-            "---",
-            self.quit_button_custom
-        ]
+        self.menu.add(self.start_stop_button)
+        self.menu.add(self.port_button)
+        self.menu.add(rumps.separator)
+        
+        # Dynamic Podcasts List
+        podcasts = self.config.get('podcasts', [])
+        
+        for index, pod in enumerate(podcasts):
+            pod_menu = rumps.MenuItem(f"🎧 {pod.get('title', 'Unknown')}")
+            
+            # Name Edit
+            name_item = rumps.MenuItem(f"Rename: {pod.get('title')}")
+            name_item.set_callback(self.create_callback_with_index(self.edit_podcast_name, index))
+            
+            # Directory Edit
+            dir_display = pod.get('dir', 'Not Set')
+            if len(dir_display) > 20:
+                dir_display = f"...{dir_display[-17:]}"
+            dir_item = rumps.MenuItem(f"Dir: {dir_display}")
+            dir_item.set_callback(self.create_callback_with_index(self.edit_podcast_dir, index))
+            
+            # Copy Link
+            copy_item = rumps.MenuItem("Copy RSS Link")
+            copy_item.set_callback(self.create_callback_with_index(self.copy_podcast_link, index))
+            
+            # Remove
+            remove_item = rumps.MenuItem("❌ Remove")
+            remove_item.set_callback(self.create_callback_with_index(self.remove_podcast, index))
+            
+            pod_menu.add(name_item)
+            pod_menu.add(dir_item)
+            pod_menu.add(rumps.separator)
+            pod_menu.add(copy_item)
+            pod_menu.add(remove_item)
+            
+            self.menu.add(pod_menu)
+        
+        self.menu.add(rumps.separator)
+        self.add_button = rumps.MenuItem("➕ Add New Podcast", callback=self.add_podcast)
+        self.menu.add(self.add_button)
+        self.menu.add(rumps.separator)
+        self.menu.add(rumps.MenuItem("Quit", callback=self.quit_app))
+
+    # Helper to pass the podcast index to callbacks
+    def create_callback_with_index(self, func, index):
+        def wrapper(sender):
+            return func(index)
+        return wrapper
 
     def load_config(self):
+        default_config = {"port": DEFAULT_PORT, "podcasts": []}
         if os.path.exists(CONFIG_FILE):
             try:
                 with open(CONFIG_FILE, "r") as f:
-                    return json.load(f)
+                    cfg = json.load(f)
+                    # Migrate old flat config if present
+                    if 'dir' in cfg and 'title' in cfg:
+                        return {
+                            "port": cfg.get("port", DEFAULT_PORT),
+                            "podcasts": [{
+                                "id": generate_id(cfg["title"]),
+                                "title": cfg["title"],
+                                "dir": cfg["dir"]
+                            }]
+                        }
+                    return cfg
             except Exception as e:
                 print(f"Error loading config: {e}")
-        return {"dir": "", "title": DEFAULT_TITLE, "port": DEFAULT_PORT}
+        return default_config
 
     def save_config(self):
         with open(CONFIG_FILE, "w") as f:
-            json.dump(self.config, f)
+            json.dump(self.config, f, indent=2)
+        self.build_menu()
 
-    def select_directory(self, _):
-        script = 'POSIX path of (choose folder with prompt "Select Podcast Directory")'
-        try:
-            result = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, check=True)
-            selected_dir = result.stdout.strip()
-            if selected_dir:
-                self.config['dir'] = selected_dir
-                self.save_config()
-                display_dir = f"...{selected_dir[-17:]}" if len(selected_dir) > 20 else selected_dir
-                self.dir_button.title = f"Directory: {display_dir}"
-                rumps.notification("Podcast App", "Directory updated", selected_dir)
-        except subprocess.CalledProcessError:
-            pass
-
-    def set_name(self, _):
-        current_title = self.config.get('title', DEFAULT_TITLE)
+    def add_podcast(self, _):
         response = rumps.Window(
             message="Enter Podcast Name:",
+            title="New Podcast",
+            default_text="My Awesome Podcast",
+            dimensions=(300, 20)
+        ).run()
+        
+        if response.clicked:
+            title = response.text.strip()
+            if not title:
+                return
+                
+            script = 'POSIX path of (choose folder with prompt "Select Directory for: ' + title + '")'
+            try:
+                result = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, check=True)
+                selected_dir = result.stdout.strip()
+                if selected_dir:
+                    new_pod = {
+                        "id": generate_id(title),
+                        "title": title,
+                        "dir": selected_dir
+                    }
+                    self.config.setdefault('podcasts', []).append(new_pod)
+                    self.save_config()
+                    rumps.notification("Podcast App", "Podcast Added", title)
+            except subprocess.CalledProcessError:
+                pass # User cancelled folder selection
+
+    def edit_podcast_name(self, index):
+        current_title = self.config['podcasts'][index]['title']
+        response = rumps.Window(
+            message="Edit Podcast Name:",
             title="Podcast App",
             default_text=current_title,
             dimensions=(300, 20)
@@ -80,13 +153,36 @@ class PodcastApp(rumps.App):
         if response.clicked:
             new_title = response.text.strip()
             if new_title:
-                self.config['title'] = new_title
+                self.config['podcasts'][index]['title'] = new_title
+                # Could optionally update ID here, but probably safer to keep old ID so URLs don't break
                 self.save_config()
-                self.name_button.title = f"Name: {new_title}"
-                if self.server_process:
-                    rumps.notification("Podcast App", "Name updated", f"New name '{new_title}' will apply on next restart.")
-                else:
-                    rumps.notification("Podcast App", "Name updated", new_title)
+
+    def edit_podcast_dir(self, index):
+        title = self.config['podcasts'][index]['title']
+        script = 'POSIX path of (choose folder with prompt "Select new directory for: ' + title + '")'
+        try:
+            result = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, check=True)
+            selected_dir = result.stdout.strip()
+            if selected_dir:
+                self.config['podcasts'][index]['dir'] = selected_dir
+                self.save_config()
+        except subprocess.CalledProcessError:
+            pass
+            
+    def remove_podcast(self, index):
+        title = self.config['podcasts'][index]['title']
+        # Simple confirmation workaround for rumps
+        response = rumps.Window(
+            message=f"Type 'delete' to remove {title}:",
+            title="Confirm Removal",
+            default_text="",
+            dimensions=(300, 20)
+        ).run()
+        
+        if response.clicked and response.text.strip().lower() == 'delete':
+            del self.config['podcasts'][index]
+            self.save_config()
+            rumps.notification("Podcast App", "Removed", title)
 
     def set_port(self, _):
         current_port = str(self.config.get('port', DEFAULT_PORT))
@@ -104,23 +200,16 @@ class PodcastApp(rumps.App):
                 if 1024 <= new_port <= 65535:
                     self.config['port'] = new_port
                     self.save_config()
-                    self.port_button.title = f"Port: {new_port}"
                     if self.server_process:
                         rumps.notification("Podcast App", "Port updated", f"Port '{new_port}' will apply on next restart.")
-                    else:
-                        rumps.notification("Podcast App", "Port updated", str(new_port))
                 else:
                     rumps.alert("Error", "Port must be between 1024 and 65535.")
             else:
                 rumps.alert("Error", "Port must be a valid number.")
 
     def toggle_server(self, _):
-        # Determine the base directory where this script resides (handling bundle)
         if getattr(sys, 'frozen', False):
-            # Running in a bundle (.app)
-            # Resources folder in the bundle
             script_dir = os.path.join(os.path.dirname(os.path.dirname(sys.executable)), "Resources")
-            # If Resources doesn't exist, fallback to base
             if not os.path.exists(script_dir):
                  script_dir = os.path.dirname(os.path.abspath(__file__))
         else:
@@ -131,32 +220,31 @@ class PodcastApp(rumps.App):
 
         if self.server_process is None:
             port = self.config.get('port', DEFAULT_PORT)
-            # Check if port is already in use
+            
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 if s.connect_ex(('127.0.0.1', port)) == 0:
                     rumps.alert("Error", f"Port {port} is already in use. Please check if another instance of the server is running or change the port.")
                     return
 
-            if not self.config.get('dir'):
-                rumps.alert("Error", "Please select a directory first.")
+            podcasts = self.config.get('podcasts', [])
+            if not podcasts:
+                rumps.alert("Error", "Please add at least one podcast directory first.")
                 return
+                
             if not os.path.exists(server_script):
                 rumps.alert("Error", f"Could not find server.py at: {server_script}")
                 return
 
             env = os.environ.copy()
-            env["PODCAST_DIR"] = self.config.get('dir')
-            env["PODCAST_TITLE"] = self.config.get('title', DEFAULT_TITLE)
+            env["PODCAST_CONFIG_JSON"] = json.dumps(podcasts)
             env["PORT"] = str(port)
             env["PYTHONPATH"] = script_dir
             
             try:
                 self.log_file = open(log_path, "a")
                 self.log_file.write(f"\n--- SESSION START: {datetime.datetime.now()} ---\n")
-                self.log_file.write(f"Script: {server_script}\n")
                 self.log_file.flush()
                 
-                # Use absolute path to python if possible
                 python_bin = sys.executable
                 
                 self.server_process = subprocess.Popen(
@@ -168,7 +256,7 @@ class PodcastApp(rumps.App):
                 )
                 self.start_stop_button.title = "Stop Server"
                 self.title = "Podcast: 🟢"
-                rumps.notification("Podcast App", "Server Started", "The podcast server is now running.")
+                rumps.notification("Podcast App", "Server Started", "Hosting multiple podcasts.")
             except Exception as e:
                 rumps.alert("Error starting server", str(e))
         else:
@@ -182,7 +270,8 @@ class PodcastApp(rumps.App):
             self.title = "Podcast: 🔴"
             rumps.notification("Podcast App", "Server Stopped", "The podcast server has been stopped.")
 
-    def copy_link(self, _):
+    def copy_podcast_link(self, index):
+        pod_id = self.config['podcasts'][index]['id']
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.connect(('10.255.255.255', 1))
@@ -193,9 +282,9 @@ class PodcastApp(rumps.App):
             s.close()
             
         port = self.config.get('port', DEFAULT_PORT)
-        url = f"http://{IP}:{port}/feed.xml"
+        url = f"http://{IP}:{port}/{pod_id}/feed.xml"
         subprocess.run(['pbcopy'], input=url.encode('utf-8'))
-        rumps.notification("Podcast App", "Copied to Clipboard", url)
+        rumps.notification("Podcast App", "Copied to Clipboard", f"Link for {self.config['podcasts'][index]['title']} copied.")
 
     def quit_app(self, _):
         if self.server_process is not None:
